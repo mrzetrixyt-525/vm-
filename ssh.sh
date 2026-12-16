@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Colors & Formatting
+# Colors & UI Styles
 CYAN=$'\033[1;36m'
 BLUE=$'\033[1;34m'
 MAGENTA=$'\033[1;35m'
@@ -12,7 +12,7 @@ GRAY=$'\033[0;90m'
 BOLD=$'\033[1m'
 RESET=$'\033[0m'
 
-# Auto-copy to Phone/Browser Clipboard (OSC 52)
+# Auto-copy to clipboard via OSC 52
 copy_to_clipboard() {
   local text="$1"
   local b64
@@ -20,58 +20,92 @@ copy_to_clipboard() {
   printf "\033]52;c;%s\a" "$b64"
 }
 
-# Clean Screen without Web-SSH WWWW glitch
+# Clean terminal without scrollback glitches
 clean_screen() {
   printf "\033[H\033[2J"
 }
 
-# Smooth Spinner Animation
+# Smooth spinner
 spinner() {
   local pid=$1
   local msg=$2
   local spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
   local i=0
   while kill -0 "$pid" 2>/dev/null; do
-    i=$(( (i+1) % 10 ))
+    i=$(( (i + 1) % 10 ))
     printf "\r  ${CYAN}${spin:$i:1}${RESET} ${WHITE}%s${RESET}" "$msg"
     sleep 0.08
   done
   printf "\r\033[K"
 }
 
-# Universal Package Installer for Any Linux VPS
+# Install required packages across major Linux distros
 install_deps() {
-  local need_curl=0
-  local need_ssh=0
-  command -v curl >/dev/null 2>&1 || need_curl=1
-  command -v ssh >/dev/null 2>&1 || need_ssh=1
+  local need_pkg=0
+  for cmd in curl ssh openssl; do
+    command -v "$cmd" >/dev/null 2>&1 || need_pkg=1
+  done
 
-  if [ "$need_curl" -eq 0 ] && [ "$need_ssh" -eq 0 ]; then
-    return 0
-  fi
+  [ "$need_pkg" -eq 0 ] && return 0
 
   (
     if command -v apt-get >/dev/null 2>&1; then
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq >/dev/null 2>&1
-      apt-get install -y -qq curl openssh-client openssh-server ca-certificates >/dev/null 2>&1
+      apt-get install -y -qq curl openssh-client openssh-server openssl ca-certificates >/dev/null 2>&1
     elif command -v dnf >/dev/null 2>&1; then
-      dnf install -y -q curl openssh-clients openssh-server >/dev/null 2>&1
+      dnf install -y -q curl openssh-clients openssh-server openssl >/dev/null 2>&1
     elif command -v yum >/dev/null 2>&1; then
-      yum install -y -q curl openssh-clients openssh-server >/dev/null 2>&1
+      yum install -y -q curl openssh-clients openssh-server openssl >/dev/null 2>&1
     elif command -v apk >/dev/null 2>&1; then
-      apk add --no-cache curl openssh-client openssh >/dev/null 2>&1
+      apk add --no-cache curl openssh-client openssh openssl >/dev/null 2>&1
     elif command -v pacman >/dev/null 2>&1; then
-      pacman -Sy --noconfirm curl openssh >/dev/null 2>&1
+      pacman -Sy --noconfirm curl openssh openssl >/dev/null 2>&1
     fi
   ) &
-  spinner $! "Checking & preparing VPS dependencies..."
+  spinner $! "Preparing system packages..."
 }
 
-# Auto-Detect Best Pinggy Region (Asia / Europe / US)
-detect_pinggy_server() {
+# Generate a strong random password and set it for the current user
+setup_ssh_password() {
+  local user
+  user="$(whoami)"
+  GENERATED_PASS="$(openssl rand -base64 14 | tr -dc 'A-Za-z0-9' | head -c 14)"
+  [ -z "$GENERATED_PASS" ] && GENERATED_PASS="RgNode$(date +%s | tail -c 6)"
+
+  if command -v chpasswd >/dev/null 2>&1; then
+    printf "%s:%s\n" "$user" "$GENERATED_PASS" | chpasswd >/dev/null 2>&1 || true
+  elif command -v passwd >/dev/null 2>&1; then
+    printf "%s\n%s\n" "$GENERATED_PASS" "$GENERATED_PASS" | passwd "$user" >/dev/null 2>&1 || true
+  fi
+
+  # Enable password authentication if sshd_config is accessible
+  if [ -f /etc/ssh/sshd_config ] && [ -w /etc/ssh/sshd_config ]; then
+    sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true
+  fi
+}
+
+# Ensure SSH daemon is active
+ensure_sshd() {
+  mkdir -p /run/sshd /var/run/sshd 2>/dev/null || true
+  if [ ! -f /etc/ssh/ssh_host_rsa_key ] && command -v ssh-keygen >/dev/null 2>&1; then
+    ssh-keygen -A >/dev/null 2>&1 || true
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || true
+  fi
+  if command -v service >/dev/null 2>&1; then
+    service ssh restart >/dev/null 2>&1 || service sshd restart >/dev/null 2>&1 || true
+  fi
+  if ! pgrep -x sshd >/dev/null 2>&1 && [ -x /usr/sbin/sshd ]; then
+    /usr/sbin/sshd >/dev/null 2>&1 || true
+  fi
+}
+
+# Auto-select nearest Pinggy region (Asia / Europe / North America)
+detect_pinggy_region() {
   local tz=""
-  local country=""
+  local cc=""
 
   if [ -f /etc/timezone ]; then
     tz=$(cat /etc/timezone 2>/dev/null)
@@ -89,9 +123,8 @@ detect_pinggy_server() {
     return
   fi
 
-  # Fallback quick IP check (1.5s timeout so it never hangs)
-  country=$(curl -s --max-time 2 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]' || true)
-  case "$country" in
+  cc=$(curl -s --max-time 2 https://ipinfo.io/country 2>/dev/null | tr -d '[:space:]' || true)
+  case "$cc" in
     BD|IN|SG|JP|AE|ID|MY|PH|TH|VN|KR|CN|HK|TW|PK|LK|NP)
       PINGGY_HOST="ap.a.pinggy.io"
       PINGGY_REGION="Asia-Pacific (Auto)"
@@ -107,25 +140,8 @@ detect_pinggy_server() {
   esac
 }
 
-# Ensure SSH Server is Ready on Any VPS (including containers)
-ensure_sshd_running() {
-  mkdir -p /run/sshd /var/run/sshd 2>/dev/null || true
-  if [ ! -f /etc/ssh/ssh_host_rsa_key ] && command -v ssh-keygen >/dev/null 2>&1; then
-    ssh-keygen -A >/dev/null 2>&1 || true
-  fi
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl start ssh >/dev/null 2>&1 || systemctl start sshd >/dev/null 2>&1 || true
-  fi
-  if command -v service >/dev/null 2>&1; then
-    service ssh start >/dev/null 2>&1 || service sshd start >/dev/null 2>&1 || true
-  fi
-  if ! pgrep -x sshd >/dev/null 2>&1 && [ -x /usr/sbin/sshd ]; then
-    /usr/sbin/sshd >/dev/null 2>&1 || true
-  fi
-}
-
-# Brand Banner
-show_banner() {
+# Brand Header GUI
+show_header() {
   clean_screen
   echo -e "${CYAN}"
   cat << "EOF"
@@ -140,21 +156,21 @@ EOF
   echo ""
 }
 
-# Start Clean Menu
+# Clean Selection GUI
 clean_screen
 echo ""
-echo -e " ${CYAN}╭──────────────────────────────────────╮${RESET}"
-echo -e " ${CYAN}│${RESET}   ${WHITE}${BOLD}RGNODES™${RESET} ${MAGENTA}By TRISHUL CLOUD${RESET}          ${CYAN}│${RESET}"
-echo -e " ${CYAN}├──────────────────────────────────────┤${RESET}"
-echo -e " ${CYAN}│${RESET}  ${GREEN}[1]${RESET} ${WHITE}SSHX${RESET} ${GRAY}(Web Shell • 24/7)${RESET}         ${CYAN}│${RESET}"
-echo -e " ${CYAN}│${RESET}  ${YELLOW}[2]${RESET} ${WHITE}SSH ${RESET} ${GRAY}(Pinggy TCP • Auto-Region)${RESET} ${CYAN}│${RESET}"
-echo -e " ${CYAN}╰──────────────────────────────────────╯${RESET}"
+echo -e " ${CYAN}╔════════════════════════════════════════╗${RESET}"
+echo -e " ${CYAN}║${RESET}  ${WHITE}${BOLD}RGNODES™${RESET} ${MAGENTA}By TRISHUL CLOUD${RESET}          ${CYAN}║${RESET}"
+echo -e " ${CYAN}╠════════════════════════════════════════╣${RESET}"
+echo -e " ${CYAN}║${RESET}  ${GREEN}[1]${RESET} ${WHITE}SSHX${RESET}  ${GRAY}• 24/7 Web Shell${RESET}           ${CYAN}║${RESET}"
+echo -e " ${CYAN}║${RESET}  ${YELLOW}[2]${RESET} ${WHITE}SSH${RESET}   ${GRAY}• Pinggy TCP + Auto Pass${RESET}   ${CYAN}║${RESET}"
+echo -e " ${CYAN}╚════════════════════════════════════════╝${RESET}"
 echo ""
-printf " ${CYAN}❯${RESET} ${WHITE}Select [1 or 2]: ${RESET}"
+printf " ${CYAN}❯${RESET} ${WHITE}Choose [1 or 2]: ${RESET}"
 read -r CHOICE
 
 # ==========================================================
-# OPTION 1: SSHX (24/7 PERMANENT + AUTO-COPY)
+# OPTION 1: SSHX (24/7 BACKGROUND + AUTO-COPY)
 # ==========================================================
 if [ "$CHOICE" = "1" ]; then
   install_deps
@@ -182,7 +198,7 @@ if [ "$CHOICE" = "1" ]; then
   fi
 
   if [ -z "$SSHX_BIN" ]; then
-    echo -e "\n ${RED}✖ Error: SSHX could not be installed on this architecture.${RESET}\n"
+    echo -e "\n ${RED}✖ SSHX binary not found after install.${RESET}\n"
     exit 1
   fi
 
@@ -191,57 +207,57 @@ if [ "$CHOICE" = "1" ]; then
   disown 2>/dev/null || true
 
   (
-    for _ in $(seq 1 40); do
+    for _ in $(seq 1 45); do
       if grep -Eo 'https://sshx\.io/s/[A-Za-z0-9_-]+#[^[:space:]]+' "$LOG_FILE" >/dev/null 2>&1; then
         break
       fi
       sleep 0.4
     done
   ) &
-  spinner $! "Creating 24/7 encrypted SSHX session..."
+  spinner $! "Starting 24/7 SSHX session..."
 
   URL="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$LOG_FILE" | grep -Eo 'https://sshx\.io/s/[A-Za-z0-9_-]+#[^[:space:]]+' | head -n 1 || true)"
 
-  show_banner
-  echo -e " ${CYAN}╭────────────────────────────────────────────╮${RESET}"
-  echo -e " ${CYAN}│${RESET} ${GREEN}● STATUS :${RESET} ${WHITE}Online 24/7 (PID: $(cat "$PID_FILE"))${RESET}"
-  echo -e " ${CYAN}│${RESET} ${MAGENTA}● UPTIME :${RESET} ${GREEN}Unlimited (Tab Close Safe)${RESET}"
+  show_header
+  echo -e " ${CYAN}╔════════════════════════════════════════════╗${RESET}"
+  echo -e " ${CYAN}║${RESET} ${GREEN}● MODE   :${RESET} ${WHITE}SSHX 24/7 (PID: $(cat "$PID_FILE"))${RESET}"
+  echo -e " ${CYAN}║${RESET} ${MAGENTA}● PERSIST:${RESET} ${GREEN}Active After Closing Tab${RESET}"
   if [ -n "$URL" ]; then
     copy_to_clipboard "$URL"
-    echo -e " ${CYAN}│${RESET} ${YELLOW}● COPY   :${RESET} ${GREEN}✔ Auto-Copied to Clipboard!${RESET}"
-    echo -e " ${CYAN}╰────────────────────────────────────────────╯${RESET}"
+    echo -e " ${CYAN}║${RESET} ${YELLOW}● CLIP   :${RESET} ${GREEN}Copied to Clipboard${RESET}"
+    echo -e " ${CYAN}╚════════════════════════════════════════════╝${RESET}"
     echo ""
-    echo -e " ${YELLOW}🔗 LINK (Tap to Open):${RESET}"
+    echo -e " ${YELLOW}Session Link:${RESET}"
     echo -e " ${CYAN}${URL}${RESET}"
   else
-    echo -e " ${CYAN}│${RESET} ${YELLOW}● LINK   :${RESET} ${GRAY}Run 'cat /tmp/sshx.log'${RESET}"
-    echo -e " ${CYAN}╰────────────────────────────────────────────╯${RESET}"
+    echo -e " ${CYAN}║${RESET} ${YELLOW}● LINK   :${RESET} ${GRAY}Check 'cat /tmp/sshx.log'${RESET}"
+    echo -e " ${CYAN}╚════════════════════════════════════════════╝${RESET}"
   fi
   echo ""
 
 # ==========================================================
-# OPTION 2: PINGGY TCP SSH (AUTO-REGION + 24/7 LOOP + AUTO-COPY)
+# OPTION 2: SSH VIA PINGGY TCP + AUTO PASSWORD + AUTO-COPY
 # ==========================================================
 elif [ "$CHOICE" = "2" ]; then
   install_deps
-  ensure_sshd_running
-  detect_pinggy_server
+  setup_ssh_password
+  ensure_sshd
+  detect_pinggy_region
 
   PINGGY_LOG="/tmp/pinggy_tcp.log"
   PINGGY_PID="/tmp/pinggy_tcp.pid"
-  PINGGY_RUNNER="/tmp/pinggy_daemon.sh"
+  PINGGY_RUNNER="/tmp/pinggy_loop.sh"
 
   if [ -f "$PINGGY_PID" ] && kill -0 "$(cat "$PINGGY_PID" 2>/dev/null)" 2>/dev/null; then
     kill "$(cat "$PINGGY_PID")" 2>/dev/null || true
   fi
   pkill -f "pinggy.io" 2>/dev/null || true
-  pkill -f "pinggy_daemon.sh" 2>/dev/null || true
+  pkill -f "pinggy_loop.sh" 2>/dev/null || true
 
   CURRENT_USER="$(whoami)"
   LOCAL_SSH_PORT="$(grep -E '^Port ' /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -n1)"
   LOCAL_SSH_PORT="${LOCAL_SSH_PORT:-22}"
 
-  # Create 24/7 Self-Healing Pinggy TCP Loop (with -tt and automatic region selection)
   cat << EOF > "$PINGGY_RUNNER"
 #!/usr/bin/env bash
 while true; do
@@ -270,33 +286,34 @@ EOF
       sleep 0.4
     done
   ) &
-  spinner $! "Auto-connecting to ${PINGGY_REGION}..."
+  spinner $! "Connecting to ${PINGGY_REGION}..."
 
   TCP_ADDR="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$PINGGY_LOG" | grep -Eo 'tcp://[a-zA-Z0-9.-]+:[0-9]+' | head -n 1 || true)"
   HOST_PART="$(echo "$TCP_ADDR" | sed -E 's|tcp://([^:]+):([0-9]+)|\1|')"
   PORT_PART="$(echo "$TCP_ADDR" | sed -E 's|tcp://([^:]+):([0-9]+)|\2|')"
   SSH_CMD="ssh ${CURRENT_USER}@${HOST_PART} -p ${PORT_PART}"
 
-  show_banner
-  echo -e " ${CYAN}╭────────────────────────────────────────────╮${RESET}"
-  echo -e " ${CYAN}│${RESET} ${GREEN}● STATUS   :${RESET} ${WHITE}Pinggy TCP Online (24/7 Loop)${RESET}"
-  echo -e " ${CYAN}│${RESET} ${BLUE}● REGION   :${RESET} ${CYAN}${PINGGY_REGION}${RESET}"
+  show_header
+  echo -e " ${CYAN}╔════════════════════════════════════════════╗${RESET}"
+  echo -e " ${CYAN}║${RESET} ${GREEN}● STATUS :${RESET} ${WHITE}Pinggy TCP Active (24/7 Loop)${RESET}"
+  echo -e " ${CYAN}║${RESET} ${BLUE}● REGION :${RESET} ${CYAN}${PINGGY_REGION}${RESET}"
+  echo -e " ${CYAN}║${RESET} ${WHITE}● USER   :${RESET} ${WHITE}${CURRENT_USER}${RESET}"
+  echo -e " ${CYAN}║${RESET} ${GREEN}● PASS   :${RESET} ${YELLOW}${GENERATED_PASS}${RESET}"
+  echo -e " ${CYAN}║${RESET} ${RED}● LIMIT  :${RESET} ${YELLOW}60 Mins / Session (Auto-Renew)${RESET}"
   if [ -n "$TCP_ADDR" ]; then
     copy_to_clipboard "$SSH_CMD"
-    echo -e " ${CYAN}│${RESET} ${YELLOW}● COPY     :${RESET} ${GREEN}✔ SSH Command Auto-Copied!${RESET}"
-    echo -e " ${CYAN}│${RESET} ${RED}⏳ LIMIT    :${RESET} ${YELLOW}60 Mins / Session (Auto-Renew)${RESET}"
-    echo -e " ${CYAN}╰────────────────────────────────────────────╯${RESET}"
+    echo -e " ${CYAN}║${RESET} ${YELLOW}● CLIP   :${RESET} ${GREEN}SSH Command Auto-Copied${RESET}"
+    echo -e " ${CYAN}╚════════════════════════════════════════════╝${RESET}"
     echo ""
-    echo -e " ${YELLOW}🌐 TCP URL :${RESET} ${CYAN}${TCP_ADDR}${RESET}"
-    echo -e " ${BLUE}💻 SSH CMD :${RESET} ${WHITE}${SSH_CMD}${RESET}"
+    echo -e " ${YELLOW}TCP Endpoint:${RESET} ${CYAN}${TCP_ADDR}${RESET}"
+    echo -e " ${BLUE}SSH Command :${RESET} ${WHITE}${SSH_CMD}${RESET}"
   else
-    echo -e " ${CYAN}│${RESET} ${RED}● STATUS   :${RESET} ${YELLOW}Retrying tunnel... check log${RESET}"
-    echo -e " ${CYAN}╰────────────────────────────────────────────╯${RESET}"
-    echo -e " ${GRAY}Run: cat /tmp/pinggy_tcp.log${RESET}"
+    echo -e " ${CYAN}║${RESET} ${RED}● STATUS :${RESET} ${YELLOW}Pending... run 'cat /tmp/pinggy_tcp.log'${RESET}"
+    echo -e " ${CYAN}╚════════════════════════════════════════════╝${RESET}"
   fi
   echo ""
 
 else
-  echo -e "\n ${RED}✖ Invalid choice! Run again and press 1 or 2.${RESET}\n"
+  echo -e "\n ${RED}✖ Invalid selection. Run again and choose 1 or 2.${RESET}\n"
   exit 1
 fi
