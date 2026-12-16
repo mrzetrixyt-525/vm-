@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -u
 
 # Colors & UI Styles
 CYAN=$'\033[1;36m'
@@ -11,6 +12,18 @@ WHITE=$'\033[1;37m'
 GRAY=$'\033[0;90m'
 BOLD=$'\033[1m'
 RESET=$'\033[0m'
+
+PASS_FILE="/tmp/rgnodes_ssh.pass"
+
+run_priv() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo -n "$@"
+  else
+    "$@"
+  fi
+}
 
 copy_to_clipboard() {
   local text="$1"
@@ -40,6 +53,7 @@ spinner() {
     printf "\r  ${CYAN}${spin:$i:1}${RESET} ${WHITE}%s${RESET}" "$msg"
     sleep 0.08
   done
+  wait "$pid" 2>/dev/null || true
   printf "\r\033[K"
 }
 
@@ -48,21 +62,24 @@ install_deps() {
   for cmd in curl ssh openssl; do
     command -v "$cmd" >/dev/null 2>&1 || need_pkg=1
   done
+  if [ ! -x /usr/sbin/sshd ] && ! command -v sshd >/dev/null 2>&1; then
+    need_pkg=1
+  fi
   [ "$need_pkg" -eq 0 ] && return 0
 
   (
     if command -v apt-get >/dev/null 2>&1; then
       export DEBIAN_FRONTEND=noninteractive
-      apt-get update -qq >/dev/null 2>&1
-      apt-get install -y -qq curl openssh-client openssh-server openssl ca-certificates >/dev/null 2>&1
+      run_priv apt-get update -qq >/dev/null 2>&1 || true
+      run_priv apt-get install -y -qq curl openssh-client openssh-server openssl ca-certificates >/dev/null 2>&1 || true
     elif command -v dnf >/dev/null 2>&1; then
-      dnf install -y -q curl openssh-clients openssh-server openssl >/dev/null 2>&1
+      run_priv dnf install -y -q curl openssh-clients openssh-server openssl >/dev/null 2>&1 || true
     elif command -v yum >/dev/null 2>&1; then
-      yum install -y -q curl openssh-clients openssh-server openssl >/dev/null 2>&1
+      run_priv yum install -y -q curl openssh-clients openssh-server openssl >/dev/null 2>&1 || true
     elif command -v apk >/dev/null 2>&1; then
-      apk add --no-cache curl openssh-client openssh openssl >/dev/null 2>&1
+      run_priv apk add --no-cache curl openssh-client openssh-server openssl ca-certificates >/dev/null 2>&1 || true
     elif command -v pacman >/dev/null 2>&1; then
-      pacman -Sy --noconfirm curl openssh openssl >/dev/null 2>&1
+      run_priv pacman -Sy --noconfirm curl openssh openssl >/dev/null 2>&1 || true
     fi
   ) &
   spinner $! "Preparing system packages..."
@@ -71,34 +88,54 @@ install_deps() {
 setup_ssh_password() {
   local user
   user="$(whoami)"
-  GENERATED_PASS="$(openssl rand -base64 14 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 14 || true)"
-  [ -z "$GENERATED_PASS" ] && GENERATED_PASS="RgNode$(date +%s | tail -c 6)"
 
-  if command -v chpasswd >/dev/null 2>&1; then
-    printf "%s:%s\n" "$user" "$GENERATED_PASS" | chpasswd >/dev/null 2>&1 || true
-  elif command -v passwd >/dev/null 2>&1; then
-    printf "%s\n%s\n" "$GENERATED_PASS" "$GENERATED_PASS" | passwd "$user" >/dev/null 2>&1 || true
+  # Generate ONLY ONCE and persist across runs
+  if [ -s "$PASS_FILE" ]; then
+    GENERATED_PASS="$(tr -d '[:space:]' < "$PASS_FILE")"
   fi
 
-  if [ -f /etc/ssh/sshd_config ] && [ -w /etc/ssh/sshd_config ]; then
-    sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true
-    sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true
+  if [ -z "${GENERATED_PASS:-}" ]; then
+    GENERATED_PASS="$(openssl rand -base64 18 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 14 || true)"
+    [ -z "$GENERATED_PASS" ] && GENERATED_PASS="RgNode$(date +%s | tail -c 6)"
+    printf "%s\n" "$GENERATED_PASS" > "$PASS_FILE"
+    chmod 600 "$PASS_FILE" 2>/dev/null || true
+  fi
+
+  if command -v chpasswd >/dev/null 2>&1; then
+    printf "%s:%s\n" "$user" "$GENERATED_PASS" | run_priv chpasswd >/dev/null 2>&1 || true
+  elif command -v passwd >/dev/null 2>&1; then
+    printf "%s\n%s\n" "$GENERATED_PASS" "$GENERATED_PASS" | run_priv passwd "$user" >/dev/null 2>&1 || true
+  fi
+
+  if [ -f /etc/ssh/sshd_config ]; then
+    run_priv sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true
+    run_priv sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true
+    if ! grep -qE '^PasswordAuthentication[[:space:]]+yes' /etc/ssh/sshd_config 2>/dev/null; then
+      printf "\nPasswordAuthentication yes\n" | run_priv tee -a /etc/ssh/sshd_config >/dev/null 2>&1 || true
+    fi
   fi
 }
 
 ensure_sshd() {
-  mkdir -p /run/sshd /var/run/sshd 2>/dev/null || true
-  if [ ! -f /etc/ssh/ssh_host_rsa_key ] && command -v ssh-keygen >/dev/null 2>&1; then
-    ssh-keygen -A >/dev/null 2>&1 || true
+  run_priv mkdir -p /run/sshd /var/run/sshd 2>/dev/null || true
+  if command -v ssh-keygen >/dev/null 2>&1; then
+    if [ ! -f /etc/ssh/ssh_host_rsa_key ] && [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+      run_priv ssh-keygen -A >/dev/null 2>&1 || true
+    fi
   fi
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || true
+
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    run_priv systemctl restart ssh >/dev/null 2>&1 || run_priv systemctl restart sshd >/dev/null 2>&1 || true
+  elif command -v service >/dev/null 2>&1; then
+    run_priv service ssh restart >/dev/null 2>&1 || run_priv service sshd restart >/dev/null 2>&1 || true
   fi
-  if command -v service >/dev/null 2>&1; then
-    service ssh restart >/dev/null 2>&1 || service sshd restart >/dev/null 2>&1 || true
-  fi
-  if ! pgrep -x sshd >/dev/null 2>&1 && [ -x /usr/sbin/sshd ]; then
-    /usr/sbin/sshd >/dev/null 2>&1 || true
+
+  if ! pgrep -x sshd >/dev/null 2>&1; then
+    if [ -x /usr/sbin/sshd ]; then
+      run_priv /usr/sbin/sshd >/dev/null 2>&1 || true
+    elif command -v sshd >/dev/null 2>&1; then
+      run_priv "$(command -v sshd)" >/dev/null 2>&1 || true
+    fi
   fi
 }
 
@@ -176,8 +213,10 @@ if [ "$CHOICE" = "1" ]; then
     kill "$(cat "$PID_FILE")" 2>/dev/null || true
     sleep 0.5
   fi
-  pkill -f "sshx" 2>/dev/null || true
+  pkill -x sshx 2>/dev/null || true
   : > "$LOG_FILE"
+
+  export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
   if ! command -v sshx >/dev/null 2>&1; then
     (curl -sSf https://sshx.io/get | sh >/dev/null 2>&1) &
@@ -201,8 +240,9 @@ if [ "$CHOICE" = "1" ]; then
   disown 2>/dev/null || true
 
   (
-    for _ in $(seq 1 50); do
-      if grep -Eo 'https://sshx\.io/s/[A-Za-z0-9_-]+#[^[:space:]]+' "$LOG_FILE" >/dev/null 2>&1; then
+    for _ in $(seq 1 75); do
+      if sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\r//g' "$LOG_FILE" 2>/dev/null \
+        | grep -Eo 'https://sshx\.io/s/[A-Za-z0-9_-]+#[^[:space:]]+' >/dev/null 2>&1; then
         break
       fi
       sleep 0.4
@@ -210,7 +250,8 @@ if [ "$CHOICE" = "1" ]; then
   ) &
   spinner $! "Starting 24/7 SSHX session..."
 
-  URL="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$LOG_FILE" | grep -Eo 'https://sshx\.io/s/[A-Za-z0-9_-]+#[^[:space:]]+' | head -n 1 || true)"
+  URL="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\r//g' "$LOG_FILE" 2>/dev/null \
+    | grep -Eo 'https://sshx\.io/s/[A-Za-z0-9_-]+#[^[:space:]]+' | head -n 1 || true)"
 
   show_header
   echo -e " ${CYAN}╔════════════════════════════════════════════╗${RESET}"
@@ -241,9 +282,10 @@ elif [ "$CHOICE" = "2" ]; then
 
   if [ -f "$PINGGY_PID" ] && kill -0 "$(cat "$PINGGY_PID" 2>/dev/null)" 2>/dev/null; then
     kill "$(cat "$PINGGY_PID")" 2>/dev/null || true
+    sleep 0.4
   fi
-  pkill -f "pinggy.io" 2>/dev/null || true
-  pkill -f "pinggy_loop.sh" 2>/dev/null || true
+  pkill -f "[p]inggy_loop.sh" 2>/dev/null || true
+  pkill -f "tcp@.*pinggy\.io" 2>/dev/null || true
   : > "$PINGGY_LOG"
 
   CURRENT_USER="$(whoami)"
@@ -254,14 +296,14 @@ elif [ "$CHOICE" = "2" ]; then
 #!/usr/bin/env bash
 while true; do
   : > "$PINGGY_LOG"
-  ssh -T -p 443 \
+  ssh -N -T -p 443 \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
     -o ServerAliveInterval=30 \
     -o ServerAliveCountMax=3 \
     -o ExitOnForwardFailure=yes \
     -R0:127.0.0.1:${LOCAL_SSH_PORT} tcp@${PINGGY_HOST} >> "$PINGGY_LOG" 2>&1 || \
-  ssh -T -p 443 \
+  ssh -N -T -p 443 \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
     -o ServerAliveInterval=30 \
@@ -278,8 +320,9 @@ EOF
   disown 2>/dev/null || true
 
   (
-    for _ in $(seq 1 50); do
-      if grep -qE 'tcp://[^[:space:]]+:[0-9]+' "$PINGGY_LOG" 2>/dev/null; then
+    for _ in $(seq 1 75); do
+      if sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\r//g' "$PINGGY_LOG" 2>/dev/null \
+        | grep -qE 'tcp://[A-Za-z0-9.-]+:[0-9]+'; then
         break
       fi
       sleep 0.4
