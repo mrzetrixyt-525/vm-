@@ -12,20 +12,24 @@ GRAY=$'\033[0;90m'
 BOLD=$'\033[1m'
 RESET=$'\033[0m'
 
-# Auto-copy to clipboard via OSC 52
 copy_to_clipboard() {
   local text="$1"
   local b64
-  b64=$(printf "%s" "$text" | base64 | tr -d '\n\r')
-  printf "\033]52;c;%s\a" "$b64"
+  b64=$(printf "%s" "$text" | base64 2>/dev/null | tr -d '\n\r' || true)
+  [ -n "$b64" ] && printf "\033]52;c;%s\a" "$b64"
+  if command -v termux-clipboard-set >/dev/null 2>&1; then
+    printf "%s" "$text" | termux-clipboard-set >/dev/null 2>&1 || true
+  elif command -v xclip >/dev/null 2>&1; then
+    printf "%s" "$text" | xclip -selection clipboard >/dev/null 2>&1 || true
+  elif command -v wl-copy >/dev/null 2>&1; then
+    printf "%s" "$text" | wl-copy >/dev/null 2>&1 || true
+  fi
 }
 
-# Clean terminal without scrollback glitches
 clean_screen() {
   printf "\033[H\033[2J"
 }
 
-# Smooth spinner
 spinner() {
   local pid=$1
   local msg=$2
@@ -39,13 +43,11 @@ spinner() {
   printf "\r\033[K"
 }
 
-# Install required packages across major Linux distros
 install_deps() {
   local need_pkg=0
   for cmd in curl ssh openssl; do
     command -v "$cmd" >/dev/null 2>&1 || need_pkg=1
   done
-
   [ "$need_pkg" -eq 0 ] && return 0
 
   (
@@ -66,11 +68,10 @@ install_deps() {
   spinner $! "Preparing system packages..."
 }
 
-# Generate a strong random password and set it for the current user
 setup_ssh_password() {
   local user
   user="$(whoami)"
-  GENERATED_PASS="$(openssl rand -base64 14 | tr -dc 'A-Za-z0-9' | head -c 14)"
+  GENERATED_PASS="$(openssl rand -base64 14 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 14 || true)"
   [ -z "$GENERATED_PASS" ] && GENERATED_PASS="RgNode$(date +%s | tail -c 6)"
 
   if command -v chpasswd >/dev/null 2>&1; then
@@ -79,13 +80,12 @@ setup_ssh_password() {
     printf "%s\n%s\n" "$GENERATED_PASS" "$GENERATED_PASS" | passwd "$user" >/dev/null 2>&1 || true
   fi
 
-  # Enable password authentication if sshd_config is accessible
   if [ -f /etc/ssh/sshd_config ] && [ -w /etc/ssh/sshd_config ]; then
     sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true
   fi
 }
 
-# Ensure SSH daemon is active
 ensure_sshd() {
   mkdir -p /run/sshd /var/run/sshd 2>/dev/null || true
   if [ ! -f /etc/ssh/ssh_host_rsa_key ] && command -v ssh-keygen >/dev/null 2>&1; then
@@ -102,13 +102,12 @@ ensure_sshd() {
   fi
 }
 
-# Auto-select nearest Pinggy region (Asia / Europe / North America)
 detect_pinggy_region() {
   local tz=""
   local cc=""
 
   if [ -f /etc/timezone ]; then
-    tz=$(cat /etc/timezone 2>/dev/null)
+    tz=$(cat /etc/timezone 2>/dev/null || true)
   elif command -v timedatectl >/dev/null 2>&1; then
     tz=$(timedatectl show -p Timezone --value 2>/dev/null || true)
   fi
@@ -134,13 +133,12 @@ detect_pinggy_region() {
       PINGGY_REGION="Europe (Auto)"
       ;;
     *)
-      PINGGY_HOST="us.a.pinggy.io"
-      PINGGY_REGION="North America (Auto)"
+      PINGGY_HOST="a.pinggy.io"
+      PINGGY_REGION="Global Auto"
       ;;
   esac
 }
 
-# Brand Header GUI
 show_header() {
   clean_screen
   echo -e "${CYAN}"
@@ -156,7 +154,6 @@ EOF
   echo ""
 }
 
-# Clean Selection GUI
 clean_screen
 echo ""
 echo -e " ${CYAN}╔════════════════════════════════════════╗${RESET}"
@@ -169,9 +166,6 @@ echo ""
 printf " ${CYAN}❯${RESET} ${WHITE}Choose [1 or 2]: ${RESET}"
 read -r CHOICE
 
-# ==========================================================
-# OPTION 1: SSHX (24/7 BACKGROUND + AUTO-COPY)
-# ==========================================================
 if [ "$CHOICE" = "1" ]; then
   install_deps
 
@@ -207,7 +201,7 @@ if [ "$CHOICE" = "1" ]; then
   disown 2>/dev/null || true
 
   (
-    for _ in $(seq 1 45); do
+    for _ in $(seq 1 50); do
       if grep -Eo 'https://sshx\.io/s/[A-Za-z0-9_-]+#[^[:space:]]+' "$LOG_FILE" >/dev/null 2>&1; then
         break
       fi
@@ -224,7 +218,7 @@ if [ "$CHOICE" = "1" ]; then
   echo -e " ${CYAN}║${RESET} ${MAGENTA}● PERSIST:${RESET} ${GREEN}Active After Closing Tab${RESET}"
   if [ -n "$URL" ]; then
     copy_to_clipboard "$URL"
-    echo -e " ${CYAN}║${RESET} ${YELLOW}● CLIP   :${RESET} ${GREEN}Copied to Clipboard${RESET}"
+    echo -e " ${CYAN}║${RESET} ${YELLOW}● CLIP   :${RESET} ${GREEN}OSC 52 Sent (Long-press to copy)${RESET}"
     echo -e " ${CYAN}╚════════════════════════════════════════════╝${RESET}"
     echo ""
     echo -e " ${YELLOW}Session Link:${RESET}"
@@ -235,9 +229,6 @@ if [ "$CHOICE" = "1" ]; then
   fi
   echo ""
 
-# ==========================================================
-# OPTION 2: SSH VIA PINGGY TCP + AUTO PASSWORD + AUTO-COPY
-# ==========================================================
 elif [ "$CHOICE" = "2" ]; then
   install_deps
   setup_ssh_password
@@ -253,23 +244,31 @@ elif [ "$CHOICE" = "2" ]; then
   fi
   pkill -f "pinggy.io" 2>/dev/null || true
   pkill -f "pinggy_loop.sh" 2>/dev/null || true
+  : > "$PINGGY_LOG"
 
   CURRENT_USER="$(whoami)"
-  LOCAL_SSH_PORT="$(grep -E '^Port ' /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -n1)"
+  LOCAL_SSH_PORT="$(grep -E '^Port ' /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -n1 || true)"
   LOCAL_SSH_PORT="${LOCAL_SSH_PORT:-22}"
 
   cat << EOF > "$PINGGY_RUNNER"
 #!/usr/bin/env bash
 while true; do
   : > "$PINGGY_LOG"
-  ssh -tt -p 443 \
+  ssh -T -p 443 \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
     -o ServerAliveInterval=30 \
     -o ServerAliveCountMax=3 \
     -o ExitOnForwardFailure=yes \
-    -R0:127.0.0.1:${LOCAL_SSH_PORT} tcp@${PINGGY_HOST} > "$PINGGY_LOG" 2>&1
-  sleep 2
+    -R0:127.0.0.1:${LOCAL_SSH_PORT} tcp@${PINGGY_HOST} >> "$PINGGY_LOG" 2>&1 || \
+  ssh -T -p 443 \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes \
+    -R0:127.0.0.1:${LOCAL_SSH_PORT} tcp@a.pinggy.io >> "$PINGGY_LOG" 2>&1
+  sleep 3
 done
 EOF
   chmod +x "$PINGGY_RUNNER"
@@ -279,8 +278,8 @@ EOF
   disown 2>/dev/null || true
 
   (
-    for _ in $(seq 1 45); do
-      if grep -Eo 'tcp://[a-zA-Z0-9.-]+:[0-9]+' "$PINGGY_LOG" >/dev/null 2>&1; then
+    for _ in $(seq 1 50); do
+      if grep -qE 'tcp://[^[:space:]]+:[0-9]+' "$PINGGY_LOG" 2>/dev/null; then
         break
       fi
       sleep 0.4
@@ -288,31 +287,38 @@ EOF
   ) &
   spinner $! "Connecting to ${PINGGY_REGION}..."
 
-  TCP_ADDR="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$PINGGY_LOG" | grep -Eo 'tcp://[a-zA-Z0-9.-]+:[0-9]+' | head -n 1 || true)"
-  HOST_PART="$(echo "$TCP_ADDR" | sed -E 's|tcp://([^:]+):([0-9]+)|\1|')"
-  PORT_PART="$(echo "$TCP_ADDR" | sed -E 's|tcp://([^:]+):([0-9]+)|\2|')"
+  CLEAN_LOG="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\r//g' "$PINGGY_LOG" 2>/dev/null || true)"
+  TCP_ADDR="$(printf "%s\n" "$CLEAN_LOG" | grep -Eo 'tcp://[A-Za-z0-9.-]+:[0-9]+' | head -n 1 || true)"
+  HOST_PART="$(printf "%s" "$TCP_ADDR" | sed -E 's|tcp://([^:]+):([0-9]+)|\1|')"
+  PORT_PART="$(printf "%s" "$TCP_ADDR" | sed -E 's|tcp://([^:]+):([0-9]+)|\2|')"
   SSH_CMD="ssh ${CURRENT_USER}@${HOST_PART} -p ${PORT_PART}"
 
   show_header
   echo -e " ${CYAN}╔════════════════════════════════════════════╗${RESET}"
-  echo -e " ${CYAN}║${RESET} ${GREEN}● STATUS :${RESET} ${WHITE}Pinggy TCP Active (24/7 Loop)${RESET}"
   echo -e " ${CYAN}║${RESET} ${BLUE}● REGION :${RESET} ${CYAN}${PINGGY_REGION}${RESET}"
   echo -e " ${CYAN}║${RESET} ${WHITE}● USER   :${RESET} ${WHITE}${CURRENT_USER}${RESET}"
   echo -e " ${CYAN}║${RESET} ${GREEN}● PASS   :${RESET} ${YELLOW}${GENERATED_PASS}${RESET}"
   echo -e " ${CYAN}║${RESET} ${RED}● LIMIT  :${RESET} ${YELLOW}60 Mins / Session (Auto-Renew)${RESET}"
-  if [ -n "$TCP_ADDR" ]; then
+
+  if [ -n "$TCP_ADDR" ] && [ -n "$HOST_PART" ] && [ -n "$PORT_PART" ]; then
     copy_to_clipboard "$SSH_CMD"
-    echo -e " ${CYAN}║${RESET} ${YELLOW}● CLIP   :${RESET} ${GREEN}SSH Command Auto-Copied${RESET}"
+    echo -e " ${CYAN}║${RESET} ${GREEN}● STATUS :${RESET} ${WHITE}Pinggy TCP Online (24/7 Loop)${RESET}"
     echo -e " ${CYAN}╚════════════════════════════════════════════╝${RESET}"
     echo ""
     echo -e " ${YELLOW}TCP Endpoint:${RESET} ${CYAN}${TCP_ADDR}${RESET}"
     echo -e " ${BLUE}SSH Command :${RESET} ${WHITE}${SSH_CMD}${RESET}"
   else
-    echo -e " ${CYAN}║${RESET} ${RED}● STATUS :${RESET} ${YELLOW}Pending... run 'cat /tmp/pinggy_tcp.log'${RESET}"
+    echo -e " ${CYAN}║${RESET} ${RED}● STATUS :${RESET} ${YELLOW}No TCP URL received from Pinggy${RESET}"
     echo -e " ${CYAN}╚════════════════════════════════════════════╝${RESET}"
+    echo ""
+    echo -e " ${YELLOW}Pinggy Output (/tmp/pinggy_tcp.log):${RESET}"
+    if [ -n "$CLEAN_LOG" ]; then
+      printf "%s\n" "$CLEAN_LOG" | tail -n 12
+    else
+      echo "  (Log is empty — check outbound port 443 / SSH access)"
+    fi
   fi
   echo ""
-
 else
   echo -e "\n ${RED}✖ Invalid selection. Run again and choose 1 or 2.${RESET}\n"
   exit 1
